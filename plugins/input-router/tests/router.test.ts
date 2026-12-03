@@ -45,8 +45,43 @@ test('a large MCP output is condensed, keeping its shape', async ($, on) => {
   expect(blocks[0]?.text).toContain('condensed!')
 })
 
-test('Bash is never touched', async ($, on) => {
-  on('tool.call', () => ({ result: { stdout: BIG, stderr: '' } }))
-  const r = await $.tool.call({ tool: 'Bash', command: 'cat a' })
+const bashRec = (stdout: string) => ({ stdout, stderr: 'warn: x', interrupted: false, returnCodeInterpretation: 'ok' })
+const answer = (text: string) => () => ({ value: { isAnswered: true as const, text, usage: USAGE } })
+
+test('large Bash stdout is condensed, other fields kept', async ($, on) => {
+  let asked = ''
+  on('model.complete', (_, e) => { asked = e.prompt; return answer('## Relevant excerpts\nline 2')() })
+  on('tool.call', () => ({ result: bashRec(BIG) }))
+  const r = await $.tool.call({ tool: 'Bash', command: 'make build', description: 'Build it' })
+  const rec = r.result as { stdout: string; stderr: string; returnCodeInterpretation: string }
+  expect(rec.stdout).toContain('[input-router]')
+  expect(rec.stdout).toContain('# raw')
+  expect(rec.stderr).toBe('warn: x')
+  expect(rec.returnCodeInterpretation).toBe('ok')
+  expect(asked).toContain('Build it')
+})
+
+test('Bash passes through: small, targeted, # raw, interrupted, background, subagent', async ($, on) => {
+  on('model.complete', answer('short'))
+  let rec: Record<string, unknown> = bashRec(BIG)
+  on('tool.call', () => ({ result: rec }))
+  const out = async (args: Record<string, unknown>) =>
+    ((await $.tool.call({ tool: 'Bash', ...args } as never)).result as { stdout: string }).stdout
+
+  for (const command of ['sed -n 1,900p f', 'journalctl | tail -500', 'grep -n foo -r .', 'cat big # raw'])
+    expect(await out({ command })).toBe(BIG)
+  expect(await out({ command: 'cat big', agentId: 'sub1' })).toBe(BIG)
+  rec = { ...bashRec(BIG), interrupted: true }
+  expect(await out({ command: 'cat big' })).toBe(BIG)
+  rec = { ...bashRec(BIG), backgroundTaskId: 'b1' }
+  expect(await out({ command: 'cat big' })).toBe(BIG)
+  rec = bashRec('small output')
+  expect(await out({ command: 'cat small' })).toBe('small output')
+})
+
+test('Bash keeps raw when condensing saves under half', async ($, on) => {
+  on('model.complete', answer(BIG.slice(0, Math.floor(BIG.length * 0.6))))
+  on('tool.call', () => ({ result: bashRec(BIG) }))
+  const r = await $.tool.call({ tool: 'Bash', command: 'cat big' })
   expect((r.result as { stdout: string }).stdout).toBe(BIG)
 })

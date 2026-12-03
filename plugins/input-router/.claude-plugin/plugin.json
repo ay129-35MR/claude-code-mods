@@ -1,7 +1,7 @@
 {
   "name": "input-router",
-  "version": "0.1.0",
-  "description": "Routes oversized Read and MCP connector outputs (over ~2,000 tokens) through Haiku, which returns only the relevant excerpts plus a summary.",
+  "version": "0.2.0",
+  "description": "Routes oversized Read, Bash and MCP connector outputs (over ~2,000 tokens) through Haiku, which returns only the relevant excerpts plus a summary.",
   "userConfig": {
     "enabled": {
       "type": "boolean",

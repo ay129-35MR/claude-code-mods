@@ -4,11 +4,15 @@ import type { Register } from 'claude-code'
 // threshold (default ~2,000 tokens), hand the payload to Haiku, which keeps
 // only the excerpts relevant to the current request plus a short summary.
 // The main context sees that condensed text in place of the raw output.
+// Bash stdout is condensed the same way above a lower bar (~1,200 tokens).
 
 const DEFAULT_THRESHOLD = 2000
 const DEFAULT_MODEL = 'claude-haiku-5-5'
 const CHARS_PER_TOKEN = 4 // rough estimate; the hook has no tokenizer
 const TIMEOUT_MS = 60_000
+const BASH_THRESHOLD = 1200
+// Commands that already ask for specific lines: never condensed.
+const TARGETED = /(^|[|;&(]\s*)(sed\s+-n|head|tail|grep\s+(-\w*n|-n)|awk\s+['"]?NR)\b/
 
 const SYSTEM = `You are input-router, a relevance filter that sits between a tool and a coding agent.
 You receive (1) the agent's current task, (2) the tool call that was made, and (3) the tool's raw output.
@@ -48,7 +52,7 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'input-router',
-      description: 'input-router: on | off | status (condense large Read/MCP outputs with Haiku)',
+      description: 'input-router: on | off | status (condense large Read/Bash/MCP outputs with Haiku)',
     })
     return next(e)
   })
@@ -145,4 +149,54 @@ export const register: Register = (on, options) => {
     }
     return { result: condensed } as typeof ran
   }).catch(($, e, next) => next(e)) // any failure: behave as if the mod weren't here
+
+  // Bash: condense large stdout on the main loop. Lower bar than Read, since
+  // Bash output is mostly logs and listings. stderr always stays raw.
+  const bashThreshold = Math.min(threshold, BASH_THRESHOLD)
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const ran = await next(e)
+    if (!enabled || ran.deny !== undefined || ran.isError === true) return ran
+    if (e.agentId !== undefined) return ran // subagents report a summary anyway
+    const command = String((e as unknown as { command?: unknown }).command ?? '')
+    if (/#\s*raw\b/.test(command) || TARGETED.test(command)) return ran
+    const rec = ran.result as {
+      stdout?: unknown; interrupted?: boolean; backgroundTaskId?: string
+      isImage?: boolean; persistedOutputPath?: string
+    } | undefined
+    if (rec === undefined || typeof rec.stdout !== 'string') return ran
+    if (rec.interrupted || rec.backgroundTaskId !== undefined || rec.isImage) return ran
+
+    const raw = rec.stdout
+    const tokens = estimateTokens(raw)
+    if (tokens <= bashThreshold) return ran
+
+    const { tool_use_id: _id, ...args } = e as unknown as Record<string, unknown>
+    $.ui.status(`input-router: condensing ${fmt(tokens)} tokens from Bash…`)
+    const r = await $.model.complete({
+      model,
+      system: SYSTEM,
+      prompt: [
+        `<task>\n${lastPrompt || '(no user request recorded yet; keep what a coding agent would most likely need)'}\n</task>`,
+        `<tool_call>\n${JSON.stringify(args).slice(0, 2000)}\n</tool_call>`,
+        `<tool_output tokens_estimated="${tokens}">\n${raw}\n</tool_output>`,
+      ].join('\n\n'),
+      maxTokens: Math.min(4096, Math.max(512, Math.floor(tokens / 3))),
+      effort: 'low',
+      timeoutMs: TIMEOUT_MS,
+    })
+    if (!r.isAnswered) {
+      $.ui.status(`input-router: ${r.reason}, passed Bash output through raw`)
+      return ran
+    }
+    const condensedTokens = estimateTokens(r.text)
+    if (condensedTokens * 2 > tokens) return ran // not worth the lossiness
+
+    const header =
+      `[input-router] stdout (~${fmt(tokens)} tokens) was condensed by ${model} to ` +
+      `~${fmt(condensedTokens)} tokens relevant to the current request. ` +
+      'Rerun the command with a trailing `# raw` comment (or narrow it with grep/head/tail/sed -n) for exact output.' +
+      (rec.persistedOutputPath ? ` Full output saved at ${rec.persistedOutputPath}.` : '')
+    $.ui.status(`input-router: Bash ${fmt(tokens)} → ${fmt(condensedTokens)} tokens`)
+    return { ...ran, result: { ...rec, stdout: `${header}\n\n${r.text.trim()}` } } as typeof ran
+  }).catch(($, e, next) => next(e))
 }
