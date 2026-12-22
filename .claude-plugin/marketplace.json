@@ -1,5 +1,5 @@
 {
-  "name": "claude-code-mods",
+  "name": "YOUR-GITHUB-USERNAME/claude-code-mods",
   "description": "Six Claude Code mods: context routing, effort and model selection, cache keep-warm, handoffs and a switchboard panel.",
   "owner": {
     "name": "ay129-35MR"
